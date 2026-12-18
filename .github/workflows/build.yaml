@@ -298,8 +298,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       # The release budget in bytes for the desktop Core; keep it equal to
-      # CORE_MAX_BYTES in concord/.github/workflows/ci.yaml.
-      CORE_MAX_BYTES: 38000000
+      # CORE_MAX_BYTES in concord/.github/workflows/ci.yaml. Upstream raised this
+      # from 38000000 to 40000000 when the core grew past the old budget.
+      CORE_MAX_BYTES: 40000000
       CONCORD_REQUIRE_APP_TREE: '1'
     steps:
       - name: Checkout
@@ -352,7 +353,10 @@ jobs:
 
       - name: Build release core
         working-directory: concord
-        run: cargo build --release -p concord-desktop
+        env:
+          CFLAGS: -DNDEBUG
+          CXXFLAGS: -DNDEBUG
+        run: cargo build --release --locked -p concord-desktop
 
       - name: Check binary size
         working-directory: concord

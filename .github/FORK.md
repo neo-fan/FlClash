@@ -24,7 +24,10 @@ What this fork owns, and why a merge does not pick it up:
   toolchain pins (`FLUTTER_VERSION`, `GO_VERSION`, `NDK_VERSION`), the CA bundle
   path and hash, the set of check jobs, and their steps must be carried over by
   hand after each sync. Compare against upstream `build.yaml` each time; Flutter
-  must satisfy the `flutter:` constraint in `pubspec.yaml`.
+  must satisfy the `flutter:` constraint in `pubspec.yaml`. The `rust-core` job's
+  `CORE_MAX_BYTES` and the release-core build flags (`CFLAGS/CXXFLAGS=-DNDEBUG`,
+  `--locked`) also come from upstream: a core that grows past the budget fails
+  the release, so carry over both when upstream raises them.
 
 - `.github/release_template.md` is `merge=ours`: one arm64 APK link instead of
   upstream's full platform matrix, pointing at this repository.
