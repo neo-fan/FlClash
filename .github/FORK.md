@@ -39,6 +39,9 @@ What this fork owns, and why a merge does not pick it up:
 - `android/app/build.gradle.kts` sets `applicationId = "com.follow.clash.homo"`
   so this build installs beside the official app. The `namespace` stays
   `com.follow.clash`, which is where the Kotlin and the manifest live.
+  `test/tool/app_identity_test.dart` asserts this fork's application id; upstream
+  added that test at v0.9.6 with the official id hardcoded, so keep the fork's
+  value there when syncing (the file otherwise follows upstream).
 - `lib/common/constant.dart` points `repository` at this fork, which is what
   the in-app update check reads; upstream's other constants follow upstream.
 - `.gitmodules` uses HTTPS URLs (Actions checks out over HTTPS) and tracks the

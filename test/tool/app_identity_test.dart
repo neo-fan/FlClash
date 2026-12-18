@@ -108,9 +108,10 @@ void main() {
       _read('android/common/src/main/res/values/strings.xml'),
       contains('<string name="app_name">$appName</string>'),
     );
+    // This fork installs beside the official app under its own application id.
     expect(
       _read('android/app/build.gradle.kts'),
-      contains('applicationId = "$packageName"'),
+      contains('applicationId = "com.follow.clash.homo"'),
     );
   });
 }
