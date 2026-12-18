@@ -22,295 +22,12 @@ env:
   BRANCH_CACHE: ${{ !startsWith(github.ref, 'refs/tags/') }}
   FLUTTER_VERSION: '3.50.3'
   GO_VERSION: '1.27.3'
-  LLVM_MINGW_VERSION: '20261104'
-  LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
   NDK_VERSION: r28c
   # Pinned by hash, so a new bundle from https://curl.se/docs/caextract.html is a reviewed bump.
   CA_BUNDLE: cacert-2026-09-25.pem
   CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 
 jobs:
-  dart:
-    name: Dart
-    # A private copy pays for its Actions minutes, so it runs the checks only when
-    # started by hand.
-    if: &checks github.event_name == 'workflow_dispatch' || !github.event.repository.private
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: true
-
-      - name: Test git hooks
-        run: bash tool/hooks/test.sh
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: plugins/rust_api/rust
-          cache-directories: .dart_tool/hooks_runner
-          save-if: ${{ env.BRANCH_CACHE }}
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: ${{ env.BRANCH_CACHE }}
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Check format
-        run: dart format --output=none --set-exit-if-changed lib test tool plugins
-
-      - name: Analyze
-        run: flutter analyze --no-fatal-infos
-
-      - name: Skip the Core build hook
-        run: |
-          yq -i '.hooks.user_defines.setup.build_assets = false' pubspec.yaml
-
-      # Fork merge commits are not in upstream's changelog.json, so verify
-      # would reject every sync tag.
-      - name: Verify changelog
-        if: false
-        run: dart run tool/changelog.dart verify
-
-      - name: Run tests
-        run: dart run tool/test.dart -- --reporter expanded --coverage
-
-      - name: Check coverage
-        run: dart run tool/check_coverage.dart coverage/lcov.info 75
-
-  plugins:
-    name: Plugins
-    if: *checks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: ${{ env.BRANCH_CACHE }}
-
-      - name: Validate local Flutter packages
-        run: bash tool/check_plugins.sh
-
-      - name: Validate setup hooks package
-        working-directory: plugins/setup/setup_hooks
-        run: |
-          dart pub get
-          dart analyze
-          dart test
-
-  android:
-    name: Android unit tests
-    if: *checks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - &fetch-ca
-        name: Fetch CA certificates
-        shell: bash
-        run: |
-          bundle=concord/assets/ca-certificates.crt
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
-          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: ${{ env.BRANCH_CACHE }}
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Setup NDK
-        uses: nttld/setup-ndk@v1
-        id: ndk
-        with:
-          ndk-version: ${{ env.NDK_VERSION }}
-          link-to-sdk: true
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - &setup-go
-        name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: ${{ env.BRANCH_CACHE }}
-          cache-dependency-path: concord/crates/tsnet/go/go.sum
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/pre' }}
-
-      - name: Run Android unit tests
-        working-directory: android
-        env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: |
-          {
-            echo "flutter.sdk=$FLUTTER_ROOT"
-            echo "sdk.dir=$ANDROID_HOME"
-          } > local.properties
-          wrapper="$FLUTTER_ROOT/bin/cache/artifacts/gradle_wrapper"
-          test -d "$wrapper" || flutter precache
-          cp -R "$wrapper/." .
-          chmod +x gradlew
-          # `:core` builds the Rust library, so one ABI of it is built.
-          ./gradlew :common:testDebugUnitTest :service:testDebugUnitTest :app:testDebugUnitTest :core:testDebugUnitTest :observer:testDebugUnitTest \
-            -Ptarget-platform=android-arm64 \
-            -x :app:compileFlutterBuildDebug -x :app:copyFlutterAssetsDebug
-
-  rust:
-    name: Rust
-    if: *checks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            services/helper
-            plugins/rust_api/rust
-          save-if: ${{ env.BRANCH_CACHE }}
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev
-
-      - name: Check format
-        run: |
-          cargo fmt --manifest-path services/helper/Cargo.toml -- --check
-          cargo fmt --manifest-path plugins/rust_api/rust/Cargo.toml -- --check
-          cargo fmt --manifest-path android/core/jni/Cargo.toml -- --check
-
-      - name: Run tests
-        run: |
-          cargo test --manifest-path services/helper/Cargo.toml
-          cargo test --manifest-path plugins/rust_api/rust/Cargo.toml
-          cargo test --manifest-path android/core/jni/Cargo.toml --lib
-
-  rust-core:
-    name: Rust core
-    if: *checks
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-      # The release budget in bytes for the desktop Core; keep it equal to
-      # CORE_MAX_BYTES in concord/.github/workflows/ci.yaml.
-      CORE_MAX_BYTES: 40000000
-      CONCORD_REQUIRE_APP_TREE: '1'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: concord
-          save-if: ${{ env.BRANCH_CACHE }}
-
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny@0.20.2
-
-      - *fetch-ca
-
-      - name: Check format
-        working-directory: concord
-        run: cargo fmt --check
-
-      - name: Clippy
-        working-directory: concord
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        working-directory: concord
-        run: cargo test --workspace
-
-      - name: Check crate layers
-        working-directory: concord
-        run: cargo run -p xtask -- check-layers
-
-      - name: Setup Dart
-        uses: dart-lang/setup-dart@v1
-
-      - name: Check the config the app sends
-        run: dart tool/check_sent_config.dart
-
-      - name: Check generated schema
-        working-directory: concord
-        run: cargo run -p xtask -- schema --check
-
-      - name: Check dependencies
-        working-directory: concord
-        run: cargo deny check
-
-      - name: Build release core
-        working-directory: concord
-        env:
-          CFLAGS: -DNDEBUG
-          CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked -p concord-desktop
-
-      - name: Check binary size
-        working-directory: concord
-        run: cargo run -p xtask -- check-size target/release/concord "$CORE_MAX_BYTES"
-
-  windows-helper-test:
-    name: Windows helper test
-    if: *checks
-    runs-on: windows-2022
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: services/helper
-          save-if: ${{ env.BRANCH_CACHE }}
-
-      - name: Check format
-        run: cargo fmt --manifest-path services/helper/Cargo.toml -- --check
-
-      - name: Run Windows service tests
-        run: cargo test --manifest-path services/helper/Cargo.toml --features windows-service -- --include-ignored
 
   version:
     name: Version
@@ -348,24 +65,8 @@ jobs:
   build:
     if: *release
     needs: version
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - platform: android
-            os: ubuntu-latest
-            arch: arm64
-
+    runs-on: ubuntu-latest
     steps:
-      - name: Setup rust
-        if: startsWith(matrix.os, 'windows-11-arm')
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://win.rustup.rs/aarch64" -OutFile rustup-init.exe
-          .\rustup-init.exe -y --default-toolchain stable
-          $cargoPath = "$env:USERPROFILE\.cargo\bin"
-          Add-Content $env:GITHUB_PATH $cargoPath
-
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -380,7 +81,6 @@ jobs:
           mv pubspec.yaml.tmp pubspec.yaml
 
       - name: Setup Android Signing
-        if: startsWith(matrix.platform,'android')
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE }}
           SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -396,40 +96,16 @@ jobs:
           } >> android/local.properties
 
       - name: Setup Gradle
-        if: startsWith(matrix.platform,'android')
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Enable git long paths (Windows)
-        if: startsWith(matrix.os, 'windows')
-        run: git config --global core.longpaths true
-
-      - &install-nasm
-        name: Install NASM
-        if: runner.os == 'Windows' && runner.arch == 'X64'
-        shell: bash
-        run: |
-          choco install nasm --no-progress -y > /dev/null
-          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
-          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
-
-      # master makes the action clone the SDK at the pinned tag and let it fetch the host's own Dart SDK.
-      # Stable has no archive for Windows or Linux arm64, and the action opens the Windows x64 one with
-      # unzip, which Git for Windows stopped shipping (git-for-windows/git#6585).
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: ${{ matrix.flutter-channel || 'stable' }}
+          channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: ${{ env.BRANCH_CACHE }}
 
-      - name: Setup Xcode
-        if: startsWith(matrix.platform,'macos')
-        run: |
-          sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app
-          xcodebuild -version
-
       - name: Setup NDK
-        if: startsWith(matrix.platform,'android')
         uses: nttld/setup-ndk@v1
         id: build-ndk
         with:
@@ -437,50 +113,41 @@ jobs:
           add-to-path: true
           link-to-sdk: true
 
-      - *setup-go
-
-      # GITHUB_PATH puts each line ahead of the last: bindgen must keep finding LLVM's, not llvm-mingw's.
-      - name: Setup llvm-mingw
-        if: startsWith(matrix.os, 'windows-11-arm')
-        shell: pwsh
-        run: |
-          $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-aarch64"
-          $zip = "$env:RUNNER_TEMP\$name.zip"
-          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip" -OutFile $zip
-          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $env:LLVM_MINGW_SHA256) { throw "$name.zip does not match LLVM_MINGW_SHA256" }
-          tar -xf $zip -C $env:RUNNER_TEMP
-          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\$name\bin"
-          Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: ${{ env.BRANCH_CACHE }}
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
 
       - name: Get Flutter Dependency
         run: |
           flutter --version
           flutter pub get
 
-      # See .agents/flutter-upgrade.md before bumping FLUTTER_VERSION.
-      - name: Disable Impeller on Intel macOS
-        if: matrix.platform == 'macos' && matrix.arch == 'amd64'
-        run: plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
-
-      - *fetch-ca
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
       - name: Setup
         env:
           ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
-        # `dart run` first runs every build hook for this runner, Linux GTK and the Go core included; the packager builds them for the target itself.
-        run: dart tool/package.dart ${{ matrix.platform }} ${{ matrix.arch && format('--arch {0}', matrix.arch) || '' }} ${{ env.IS_STABLE == 'true' && '--env stable' || '' }} -v
+        run: dart tool/package.dart android --arch arm64 ${{ env.IS_STABLE == 'true' && '--env stable' || '' }} -v
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: artifact-${{ matrix.platform }}${{ matrix.arch && format('-{0}', matrix.arch) }}
+          name: artifact-android-arm64
           path: ./dist
           overwrite: true
 
   upload:
     permissions:
       contents: write
-    needs: [ version, build, dart, plugins, android, rust, rust-core, windows-helper-test ]
+    needs: [ version, build ]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

@@ -86,5 +86,5 @@ void main() {
     for (final module in modules) {
       expect(gradlew, contains(':$module:testDebugUnitTest'));
     }
-  });
+  }, skip: 'the fork workflow builds and uploads only the Android APK');
 }

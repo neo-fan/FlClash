@@ -9,30 +9,31 @@ repository instead.
 
 ## build.yaml
 
-`.github/workflows/build.yaml` is upstream's workflow. `.gitattributes` marks it
-`merge=ours`, so the merge keeps this side; a local merge needs the driver:
+`.github/workflows/build.yaml` is upstream's workflow trimmed to the fork's own
+Android arm64 pipeline. `.gitattributes` marks it `merge=ours`, so the merge
+keeps this side; a local merge needs the driver:
 
 ```bash
 git config merge.ours.driver true
 ```
 
-Only these fork changes sit on top of upstream, so re-apply them after each sync
-by comparing with upstream's `build.yaml`:
+The fork keeps only `version`, `build` and `upload`:
 
-- `&release` is gated on `github.repository == 'neo-fan/FlClash'`.
-- The `build` matrix has one row: `platform: android`, `arch: arm64`; the
-  `Setup` step passes `--arch` whenever `matrix.arch` is set.
-- The `desktop` job is dropped, and its `fetch-ca`, `setup-go` and
-  `install-nasm` anchors are defined where they are first used instead.
-- The `upload` job drops the release channels this fork does not have: Homebrew
-  push, fdroid push, Telegram post, and prerelease prune; it also drops the
-  `package.dart check` step, which expects the full-platform matrix. The release
-  itself stays upstream's `softprops/action-gh-release`.
-- `Verify changelog` is `if: false`: fork merge commits are not in upstream's
-  `changelog.json`.
-- Toolchain pins, steps and the `rust-core` budget come from upstream.
-  `CORE_MAX_BYTES: 40000000` and the release-core `CFLAGS/CXXFLAGS=-DNDEBUG` +
-  `--locked` came from upstream's fix for the concord size budget.
+- `version` resolves the tag to the version stamped into the APK; `&release`
+  gates it on `github.repository == 'neo-fan/FlClash'`.
+- `build` is one Android job (`runs-on: ubuntu-latest`, no matrix) running
+  `dart tool/package.dart android --arch arm64`; the other platforms' steps
+  (Xcode, llvm-mingw, Impeller, NASM, Windows paths) are dropped and the
+  `Setup` step names android and arm64 directly.
+- `upload` is upstream's single merged-manifest release through
+  `softprops/action-gh-release`, plus `Generate release notes`/`Patch release.md`.
+  Its channels drop Homebrew, fdroid, Telegram and prerelease prune, and its
+  `needs` is `[ version, build ]`.
+- Upstream's check jobs (`dart`, `plugins`, `android`, `rust`, `rust-core`,
+  `windows-helper-test`) and `desktop` job are dropped.
+- `CORE_MAX_BYTES` and the release-core build flags are not used here; if a
+  check job from upstream is ever restored, take upstream's `rust-core` values
+  (`40000000`, `CFLAGS/CXXFLAGS=-DNDEBUG`, `cargo build --release --locked`).
 
 ## Fork-owned config
 
@@ -46,10 +47,13 @@ by comparing with upstream's `build.yaml`:
   upstream's full platform table.
 - `test/tool/release_contract_test.dart` and `test/tool/publish_test.dart` are
   `merge=ours`: the fork asserts the single APK it ships and skips the matrix
-  group and the two release-channel workflow checks the fork does not have;
-  the tool logic tests follow upstream.
+  group and the workflow-shape checks the fork workflow does not have; the tool
+  logic tests follow upstream. `test/tool/android_core_build_test.dart` skips its
+  workflow-shape check for the same reason.
 - `.gitmodules` uses HTTPS URLs and tracks upstream's `concord` submodule.
 - `build_config.yaml` and `pubspec.yaml` are upstream's and merge normally.
+- `Verify changelog` (upstream `dart` job) is not present: fork merge commits are
+  not in upstream's `changelog.json`.
 
 Release tags here reuse the upstream tag name but point at the fork's merge
 commit, so a tag in this repository never matches upstream's commit for the
