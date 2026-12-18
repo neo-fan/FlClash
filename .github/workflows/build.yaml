@@ -1,4 +1,5 @@
 name: build
+run-name: ${{ github.ref_type == 'tag' && format('release {0}', github.ref_name) || '' }}
 
 on:
   push:
@@ -12,16 +13,22 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
+permissions:
+  contents: read
+
 env:
   IS_STABLE: ${{ !contains(github.ref, '-') }}
   # See CI Caches in .agents/commands.md.
   BRANCH_CACHE: ${{ !startsWith(github.ref, 'refs/tags/') }}
-  # Must satisfy the `flutter:` constraint in pubspec.yaml. Upstream raises it
-  # with the SDK, and this file keeps the fork's side across a merge, so the
-  # value has to be carried over by hand.
-  FLUTTER_VERSION: '3.50.1'
-  GO_VERSION: '1.27.1'
+  # Must satisfy the `flutter:` constraint in pubspec.yaml; carried over by hand.
+  FLUTTER_VERSION: '3.50.3'
+  GO_VERSION: '1.27.3'
+  LLVM_MINGW_VERSION: '20261104'
+  LLVM_MINGW_SHA256: 7d7f8387a8706639b0b47a629d6e23f8b3ef9acce67e9832b8cd4c5bb2816eab
   NDK_VERSION: r28c
+  # Pinned by hash, so a new bundle from https://curl.se/docs/caextract.html is a reviewed bump.
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 
 jobs:
   dart:
@@ -55,7 +62,9 @@ jobs:
           cache: ${{ env.BRANCH_CACHE }}
 
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev
 
       - name: Install dependencies
         run: flutter pub get
@@ -66,12 +75,10 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos
 
-      - name: Skip the Go core build hook
+      - name: Skip the Core build hook
         run: |
           yq -i '.hooks.user_defines.setup.build_assets = false' pubspec.yaml
 
-      # Releases here create tags that upstream's changelog.json never recorded,
-      # so verify would reject every auto-created tag on the next main push.
       - name: Verify changelog
         if: false
         run: dart run tool/changelog.dart verify
@@ -81,7 +88,6 @@ jobs:
 
       - name: Check coverage
         run: dart run tool/check_coverage.dart coverage/lcov.info 75
-
   plugins:
     name: Plugins
     if: *checks
@@ -108,50 +114,92 @@ jobs:
           dart pub get
           dart analyze
           dart test
-
-  go:
-    name: Go core
-    if: *checks
-    runs-on: ubuntu-latest
+  desktop:
+    name: Desktop ${{ matrix.platform }}
+    if: (github.event_name == 'workflow_dispatch' || !github.event.repository.private) && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+          - platform: windows
+            os: windows-2022
+            flutter-channel: master
+          - platform: macos
+            os: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Setup Go
+      - &fetch-ca
+        name: Fetch CA certificates
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.platform }}
+          workspaces: |
+            services/helper
+            plugins/rust_api/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Enable git long paths (Windows)
+        if: matrix.platform == 'windows'
+        run: git config --global core.longpaths true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ matrix.flutter-channel || 'stable' }}
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgtk-3-dev libsecret-1-dev
+
+      - name: Setup Xcode
+        if: matrix.platform == 'macos'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app
+          xcodebuild -version
+
+      # BoringSSL's x86_64 assembly needs NASM; arm64 assembles with clang-cl.
+      - &install-nasm
+        name: Install NASM
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - &setup-go
+        name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: ${{ env.BRANCH_CACHE }}
-          cache-dependency-path: core/go.sum
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
 
-      - name: Validate Go core wrapper
-        working-directory: core
-        env:
-          CGO_ENABLED: 0
-        run: |
-          if ! compgen -G '*_test.go' > /dev/null; then
-            echo 'No Go tests found in core/; the test step would pass vacuously.' >&2
-            exit 1
-          fi
-          test -z "$(gofmt -l ./*.go ./cmd ./mobile ./platform ./timezone ./tun)" || {
-            gofmt -l ./*.go ./cmd ./mobile ./platform ./timezone ./tun >&2
-            exit 1
-          }
-          go test -count=1 .
-          go vet . ./cmd/...
-          GOOS=linux go vet ./platform
+      - name: Install dependencies
+        run: flutter pub get
 
-      - name: Validate the Android core library
-        working-directory: core
-        env:
-          CGO_ENABLED: 0
-        run: |
-          tags="$(sed -n 's/^tags: *//p' ../build_config.yaml)"
-          test -n "$tags" || { echo 'Could not read tags from build_config.yaml' >&2; exit 1; }
-          GOOS=android GOARCH=arm64 go vet "-tags=$tags" . ./mobile ./tun ./platform
-
+      # Compiles the desktop runners and the native plugin code that only the
+      # tagged release matrix built before; the bundle itself is discarded.
+      - name: Build debug bundle
+        run: flutter build ${{ matrix.platform }} --debug
   android:
     name: Android unit tests
     if: *checks
@@ -162,14 +210,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: ${{ env.BRANCH_CACHE }}
-          cache-dependency-path: |
-            core/go.sum
-            android/core/build.gradle.kts
+      - *fetch-ca
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -194,10 +235,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - *setup-go
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/pre' }}
 
       - name: Run Android unit tests
         working-directory: android
@@ -212,12 +255,10 @@ jobs:
           test -d "$wrapper" || flutter precache
           cp -R "$wrapper/." .
           chmod +x gradlew
-          # No JVM unit test loads the Core or the Flutter build, but `:core` compiles against
-          # the gomobile AAR, so one ABI of it is built.
-          ./gradlew :common:testDebugUnitTest :service:testDebugUnitTest :app:testDebugUnitTest \
+          # `:core` builds the Rust library, so one ABI of it is built.
+          ./gradlew :common:testDebugUnitTest :service:testDebugUnitTest :app:testDebugUnitTest :core:testDebugUnitTest :observer:testDebugUnitTest \
             -Ptarget-platform=android-arm64 \
             -x :app:compileFlutterBuildDebug -x :app:copyFlutterAssetsDebug
-
   rust:
     name: Rust
     if: *checks
@@ -234,21 +275,88 @@ jobs:
             plugins/rust_api/rust
           save-if: ${{ env.BRANCH_CACHE }}
 
-      # plugins/rust_api pulls glib through the desktop stack; without the
-      # pkg-config files glib-sys fails before any test runs.
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev
 
       - name: Check format
         run: |
           cargo fmt --manifest-path services/helper/Cargo.toml -- --check
           cargo fmt --manifest-path plugins/rust_api/rust/Cargo.toml -- --check
+          cargo fmt --manifest-path android/core/jni/Cargo.toml -- --check
 
       - name: Run tests
         run: |
           cargo test --manifest-path services/helper/Cargo.toml
           cargo test --manifest-path plugins/rust_api/rust/Cargo.toml
+          cargo test --manifest-path android/core/jni/Cargo.toml --lib
+  rust-core:
+    name: Rust core
+    if: *checks
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # The release budget in bytes for the desktop Core; keep it equal to
+      # CORE_MAX_BYTES in concord/.github/workflows/ci.yaml.
+      CORE_MAX_BYTES: 38000000
+      CONCORD_REQUIRE_APP_TREE: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
 
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: concord
+          save-if: ${{ env.BRANCH_CACHE }}
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - *fetch-ca
+
+      - name: Check format
+        working-directory: concord
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: concord
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        working-directory: concord
+        run: cargo test --workspace
+
+      - name: Check crate layers
+        working-directory: concord
+        run: cargo run -p xtask -- check-layers
+
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+
+      - name: Check the config the app sends
+        run: dart tool/check_sent_config.dart
+
+      - name: Check generated schema
+        working-directory: concord
+        run: cargo run -p xtask -- schema --check
+
+      - name: Check dependencies
+        working-directory: concord
+        run: cargo deny check
+
+      - name: Build release core
+        working-directory: concord
+        run: cargo build --release -p concord-desktop
+
+      - name: Check binary size
+        working-directory: concord
+        run: cargo run -p xtask -- check-size target/release/concord "$CORE_MAX_BYTES"
   windows-helper-test:
     name: Windows helper test
     if: *checks
@@ -267,8 +375,7 @@ jobs:
         run: cargo fmt --manifest-path services/helper/Cargo.toml -- --check
 
       - name: Run Windows service tests
-        run: cargo test --manifest-path services/helper/Cargo.toml --features windows-service
-
+        run: cargo test --manifest-path services/helper/Cargo.toml --features windows-service -- --include-ignored
   build:
     # Only an upstream release tag (or a manual run) produces artifacts.
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
@@ -298,7 +405,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: ${{ env.BRANCH_CACHE }}
-          cache-dependency-path: core/go.sum
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -331,7 +438,7 @@ jobs:
           CA_BUNDLE: cacert-2026-09-25.pem
           CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
         run: |
-          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          bundle=concord/assets/ca-certificates.crt
           curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
@@ -346,12 +453,11 @@ jobs:
           name: artifact-android-arm64
           path: ./dist
           overwrite: true
-
   upload:
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
-    needs: [ build, dart, plugins, go, android, rust, windows-helper-test ]
+    needs: [ build, dart, plugins, android, rust, rust-core, windows-helper-test ]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

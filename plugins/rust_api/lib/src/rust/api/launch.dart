@@ -41,3 +41,13 @@ int? readLocalMachineDword({required String key, required String value}) =>
       key: key,
       value: value,
     );
+
+/// A `REG_EXPAND_SZ` value comes back as stored, unexpanded.
+String? readLocalMachineString({required String key, required String value}) =>
+    RustLib.instance.api.crateApiLaunchReadLocalMachineString(
+      key: key,
+      value: value,
+    );
+
+String? programFilesDir() =>
+    RustLib.instance.api.crateApiLaunchProgramFilesDir();
