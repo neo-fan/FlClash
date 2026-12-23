@@ -2,10 +2,19 @@
 
 This repository follows `concord-net/FlClash` (formerly `chen08209/FlClash`)
 and publishes its own Android arm64 build. `sync-upstream.yaml` merges upstream
-`main` daily, tags the fork commit with the upstream release tag, and dispatches
-the release build. The dispatch names `$GITHUB_REPOSITORY` explicitly: the sync
-adds an `upstream` remote, and an unqualified `gh workflow run` targets that
-repository instead.
+`main` daily and tags the fork commit with the upstream release tag using
+`SYNC_TOKEN`. Pushing the tag with a token other than the default `GITHUB_TOKEN`
+is what triggers `build.yaml`'s `on.push.tags` release pipeline: pushes made
+with `GITHUB_TOKEN` do not start workflows, and a `workflow_dispatch` run is
+skipped by the `push`-only release gate.
+
+## Release sync token
+
+`SYNC_TOKEN` is a repository secret holding a fine-grained PAT scoped to this
+repository only, with `Contents: Read and write`. Set it with
+`gh secret set SYNC_TOKEN`, and rotate it before expiry. Checkout uses
+`persist-credentials: false` so the anonymous `upstream` fetch reads the public
+upstream repository, and only the two `origin` pushes use `SYNC_TOKEN`.
 
 ## build.yaml
 
